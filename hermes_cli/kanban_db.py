@@ -2033,6 +2033,39 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
+def _wake_due_scheduled(conn: sqlite3.Connection) -> int:
+    """Under write_txn, consume only the latest explicit, zoned deadline."""
+    from datetime import datetime
+
+    now = time.time()
+    promoted = 0
+    rows = conn.execute("""
+        SELECT t.id, e.payload FROM tasks t JOIN task_events e ON e.id = (
+            SELECT max(id) FROM task_events WHERE task_id = t.id AND kind = 'scheduled'
+        ) WHERE t.status = 'scheduled' AND t.current_run_id IS NULL
+          AND t.claim_lock IS NULL AND t.worker_pid IS NULL
+    """).fetchall()
+    for task_id, payload in rows:
+        try:
+            data = json.loads(payload)
+            reason = data.get("reason") if isinstance(data, dict) else None
+            if not isinstance(reason, str) or reason.count("SCHEDULED_UNTIL=") != 1:
+                continue
+            match = re.search(
+                r"(?:^|\s)SCHEDULED_UNTIL=(\d{4}-\d\d-\d\dT\d\d:\d\d"
+                r"(?::\d\d(?:\.\d{1,6})?)?(?:Z|[+-]\d\d:[0-5]\d))(?=\s|$)", reason,
+            )
+            if not match or datetime.fromisoformat(match[1].replace("Z", "+00:00")).timestamp() > now:
+                continue
+        except (TypeError, ValueError, OverflowError):
+            continue
+        status = _landing_status_after_parents(conn, task_id)
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, task_id))
+        _append_event(conn, task_id, "unblocked", {"status": status, "scheduled_until": match[1]})
+        promoted += status == "ready"
+    return promoted
+
+
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
     returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
@@ -2047,8 +2080,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
-    promoted = 0
     with write_txn(conn):
+        promoted = _wake_due_scheduled(conn)
         todo_rows = conn.execute(
             "SELECT id, status, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"

@@ -190,6 +190,31 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
 
 
 
+def test_timed_schedule_regates_once():
+    with sqlite3.connect(":memory:", isolation_level=None) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(kb.SCHEMA_SQL)
+        kbc._migrate_add_optional_columns(conn)
+        parent = kb.create_task(conn, title="parent", assignee="ops")
+        child = kb.create_task(conn, title="child", assignee="ops", parents=[parent])
+        due = "SCHEDULED_UNTIL=2001-01-01T00:00:00Z retry"
+        for task in (parent, child):
+            assert kb.schedule_task(conn, task, reason=due)
+        parked = []
+        for reason in ("event only", "SCHEDULED_UNTIL=2001-01-01T00:00:00",
+                       "SCHEDULED_UNTIL=2099-12-01T00:00:00+00:00", due + " " + due):
+            task = kb.create_task(conn, title="parked", assignee="ops")
+            assert kb.schedule_task(conn, task, reason=due)
+            assert kb.unblock_task(conn, task)
+            assert kb.schedule_task(conn, task, reason=reason)
+            parked.append(task)
+        assert kb.recompute_ready(conn) == 1
+        assert kb.get_task(conn, parent).status == "ready"
+        assert kb.get_task(conn, child).status == "todo"
+        assert all(kb.get_task(conn, t).status == "scheduled" for t in parked)
+        assert kb.recompute_ready(conn) == 0
+
+
 def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="delayed recheck", assignee="ops")
