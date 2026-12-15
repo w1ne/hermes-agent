@@ -967,16 +967,10 @@ def _import_members_exclusive(
 
 
 def _revive_gateway_after_import(hermes_root: Path) -> None:
-    """Start an installed gateway service after a restore, best-effort and prompt-free.
-
-    Bot tokens and cron jobs are inert without a gateway (a platform-less gateway is supported, so
-    this is safe for any backup); failures print a manual fallback, never fail the import. Only
-    revived when the restore landed in the default home or no other install exists: a sandbox or
-    profile restore must not install a second gateway on the default service name.
+    """Revive the service after restore, without probing another profile's secrets.
+    Named profiles must never install a second default gateway. Other isolated homes
+    revive only if no install exists. Service failures never fail the import.
     """
-    # A named profile restore must never install a second gateway. This is known from
-    # the destination path and needs no probe of the unrelated default-home secrets
-    # (which tests forbid and a restricted profile may not be allowed to read).
     if hermes_root.parent.name == 'profiles':
         print("\nRestored into a named profile home; leaving gateway service unchanged.")
         return
