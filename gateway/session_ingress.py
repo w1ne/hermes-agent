@@ -272,6 +272,33 @@ async def _release_turn_marker(authority, event):
         await authority.runner._clear_durable_active_turn(event)
 
 
+# Retry only when a native adapter is temporarily unavailable; never skip authorization.
+_NATIVE_REAUTH_RETRY_MIN_S, _NATIVE_REAUTH_RETRY_MAX_S = 2.0, 60.0
+
+
+async def retry_claim_refusal(authority, ref, live, exc, backoff):
+    """Return (handled, backoff); handled with None means the drain must stop."""
+    if exc.reason == 'unknown_execution':
+        # Only unattended lost turns settle automatically; a person's turn stays paused.
+        from gateway.session_unattended_unknown import settle_unattended_unknown
+        return await settle_unattended_unknown(authority, ref), backoff
+    if exc.reason != 'not_found':
+        return False, backoff
+    pending = await authority_persistence(authority).aio.admissions.list(session_id=ref.session_id)
+    first = next((item for item in pending if item.status == 'queued'), None)
+    if first is None or 'native_text_v1' not in first.payload:
+        return False, backoff
+    # Preserve the durable FIFO and retry the current connector through normal authorization.
+    authority._pause(ref, 'reauthorization_retry')
+    if authority._drain_stopping(ref, live):
+        return True, None
+    backoff = min(max(backoff * 2, _NATIVE_REAUTH_RETRY_MIN_S), _NATIVE_REAUTH_RETRY_MAX_S)
+    logger.warning('Session %s native connector not found; retrying re-authorization in %.1fs',
+                   ref.session_id, backoff)
+    await asyncio.sleep(backoff)
+    return True, backoff
+
+
 def pause_notice(authority, ref, reason):
     """The committed input stays queued behind a paused FIFO (a turn lost across an owner
     restart, or a head the preflight refused). Tell the platform user once per pause episode

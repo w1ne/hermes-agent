@@ -35,10 +35,7 @@ from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreReplaced
 from storage_errors import is_disk_full_error
 
-# Capped backoff for a claim refused by transient storage (writer lock, full disk).
-_CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
-# Retry when a native adapter is temporarily unavailable; never skip fresh authorization.
-_NATIVE_REAUTH_RETRY_MIN_S, _NATIVE_REAUTH_RETRY_MAX_S = 2.0, 60.0
+_CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0  # transient storage backoff
 # Longest a settled turn's adapter may hold its adopted crash marker before the follower is claimed.
 _MARKER_RELEASE_WAIT_S = 60.0
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
@@ -1703,31 +1700,13 @@ class SessionAuthority:
                 try:
                     row, first = await self._claim_next(ref, live)
                 except AuthorityRefusal as exc:
-                    if exc.reason == 'unknown_execution':
-                        # An automation turn nobody is waiting on settles interrupted (GW-10); only a
-                        # person's lost turn keeps the FIFO paused for them to resolve.
-                        from gateway.session_unattended_unknown import settle_unattended_unknown
-                        if await settle_unattended_unknown(self, ref):
-                            continue
-                    if exc.reason == 'not_found':
-                        # A native transport may disconnect after a turn is admitted. Keep its
-                        # durable FIFO intact, retry the CURRENT connector, and only claim
-                        # when normal authorization succeeds. Other missing-resource errors
-                        # retain the existing fail-closed behavior.
-                        pending = await authority_persistence(self).aio.admissions.list(session_id=ref.session_id)
-                        first = next((item for item in pending if item.status == 'queued'), None)
-                        if first is not None and 'native_text_v1' in first.payload:
-                            self._pause(ref, 'reauthorization_retry')
-                            if self._drain_stopping(ref, live):
-                                return None
-                            backoff = min(max(backoff * 2, _NATIVE_REAUTH_RETRY_MIN_S),
-                                          _NATIVE_REAUTH_RETRY_MAX_S)
-                            import logging
-                            logging.getLogger(__name__).warning(
-                                'Session %s native connector not found; retrying re-authorization in %.1fs',
-                                ref.session_id, backoff)
-                            await asyncio.sleep(backoff)
-                            continue
+                    from gateway.session_ingress import retry_claim_refusal
+                    handled, delay = await retry_claim_refusal(self, ref, live, exc, backoff)
+                    if handled:
+                        if delay is None:
+                            return None
+                        backoff = delay
+                        continue
                     if exc.reason == 'admission_conflict':
                         # A verdict on the head alone (its route or binding moved under it) that every drain
                         # repeats: pausing behind it strands the FIFO for good. Refused only once the same

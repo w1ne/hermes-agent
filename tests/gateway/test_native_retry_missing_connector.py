@@ -18,7 +18,7 @@ from gateway.session_ingress import pause_notice
 async def test_missing_native_connector_retries_with_fresh_authorization(
     monkeypatch, reason, native, retries,
 ):
-    import gateway.session_authority as mod
+    import gateway.session_ingress as mod
 
     pending = [SimpleNamespace(status='queued', payload={
         'native_text_v1': {}} if native else {'text': 'local'})]
